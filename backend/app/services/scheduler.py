@@ -7,6 +7,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import func as sa_func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.config import get_settings
+from app.services.download_runner import reap_orphaned_downloads
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -395,6 +396,12 @@ def start_scheduler():
         check_tracked_series,
         trigger=IntervalTrigger(hours=settings.tracker_interval_hours),
         id="check_tracked_series",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        reap_orphaned_downloads,
+        trigger=IntervalTrigger(minutes=5),
+        id="reap_orphaned_downloads",
         replace_existing=True,
     )
     scheduler.start()
