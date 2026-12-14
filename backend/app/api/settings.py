@@ -10,7 +10,8 @@ from app.services import downloader as dl_service
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 _DEFAULTS = {
-    "max_concurrent_downloads": "3",
+    # Xtream accounts commonly allow a single connection; more just collects 463s.
+    "max_concurrent_downloads": "1",
     "download_chunks": "16",
     "speed_limit_bps": "0",
     "max_retries": "2",

@@ -1,17 +1,14 @@
-"""IDM-like parallel chunk download engine."""
+"""Single-stream download engine with resume, retries and a concurrency limit."""
 from __future__ import annotations
 import asyncio
 import aiohttp
 import os
 import time
 import logging
-from pathlib import Path
-from typing import TYPE_CHECKING
+from collections import deque
+from datetime import datetime, timezone
 
 from app.services import xtream
-
-if TYPE_CHECKING:
-    from app.database import AsyncSession
 
 logger = logging.getLogger(__name__)
 
@@ -86,75 +83,112 @@ async def _broadcast(download_id: int, data: dict):
         await _ws_manager.broadcast({"download_id": download_id, **data})
 
 
-async def _check_range_support(session: aiohttp.ClientSession, url: str, download_id: int) -> tuple[bool, int]:
-    """Check if server supports byte ranges. Returns (supports_range, content_length)."""
+# Progress goes to WebSocket clients every second but to the database only every
+# few seconds: writing a row per 64 KB chunk (~14 commits/s per download) is what
+# pushed the shared Postgres over its memory limit and took every download down.
+BROADCAST_INTERVAL_S = 1.0
+PERSIST_INTERVAL_S = 5.0
+SPEED_WINDOW_S = 5.0
+MIN_SPEED_WINDOW_S = 0.5
+READ_CHUNK = 65536
+RETRY_BACKOFF_STEP_S = 2.0
+# 463 is what this provider answers when the account's single connection is still
+# held (e.g. by a dropped attempt the server hasn't noticed yet); it clears on its own.
+_RETRYABLE_STATUSES = {429, 463}
+_STREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=30, sock_read=120)
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    if isinstance(exc, (IncompleteDownloadError, asyncio.TimeoutError)):
+        return True
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return exc.status >= 500 or exc.status in _RETRYABLE_STATUSES
+    return isinstance(exc, aiohttp.ClientError)
+
+
+def _file_size(path: str) -> int:
     try:
-        async with session.head(url, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-            content_length = int(resp.headers.get("Content-Length", 0))
-            accept_ranges = resp.headers.get("Accept-Ranges", "none").lower()
-            return accept_ranges != "none" and content_length > 0, content_length
+        return os.path.getsize(path)
+    except FileNotFoundError:
+        return 0
+
+
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def _range_start(resp: aiohttp.ClientResponse) -> int | None:
+    """First byte of a 206 body, from `Content-Range: bytes <start>-<end>/<total>`."""
+    start = resp.headers.get("Content-Range", "").partition(" ")[2].partition("-")[0]
+    return int(start) if start.isdigit() else None
+
+
+def _expected_total(resp: aiohttp.ClientResponse) -> int:
+    """Full file size from the response, or 0 when the server doesn't say."""
+    if resp.status == 206:
+        total = resp.headers.get("Content-Range", "").rpartition("/")[2]
+        return int(total) if total.isdigit() else 0
+    length = resp.headers.get("Content-Length", "")
+    return int(length) if length.isdigit() else 0
+
+
+class _Meter:
+    """Current speed over a short window, plus the pacing for the speed limit.
+
+    Both start from the bytes already on disk, so resuming a half-finished file
+    doesn't show those bytes as if they arrived in the first second.
+    """
+
+    def __init__(self, current_bytes: int):
+        self.restart(current_bytes)
+
+    def restart(self, current_bytes: int) -> None:
+        now = time.monotonic()
+        self._window: deque[tuple[float, int]] = deque([(now, current_bytes)])
+        self._pace_start = now
+        self._pace_bytes = current_bytes
+        self._last_speed = 0
+
+    def speed(self, current_bytes: int) -> int:
+        now = time.monotonic()
+        self._window.append((now, current_bytes))
+        while len(self._window) > 2 and now - self._window[0][0] > SPEED_WINDOW_S:
+            self._window.popleft()
+        start_t, start_bytes = self._window[0]
+        elapsed = now - start_t
+        # Right after a restart (resume from pause) the window is milliseconds
+        # wide and one chunk would read as a huge speed.
+        if elapsed >= MIN_SPEED_WINDOW_S:
+            self._last_speed = int((current_bytes - start_bytes) / elapsed)
+        return self._last_speed
+
+    def throttle_delay(self, current_bytes: int, limit_bps: int) -> float:
+        if limit_bps <= 0:
+            return 0.0
+        due = (current_bytes - self._pace_bytes) / limit_bps
+        return max(0.0, due - (time.monotonic() - self._pace_start))
+
+
+async def _save_progress(db_updater, download_id: int, **fields) -> None:
+    """A missed progress write is harmless; it must never kill the download."""
+    if not db_updater:
+        return
+    try:
+        await db_updater(download_id, **fields)
     except Exception as e:
-        logger.warning(f"[Download #{download_id}] HEAD request failed (no range support): {e}")
-        return False, 0
-
-
-async def _download_chunk(
-    session: aiohttp.ClientSession,
-    url: str,
-    start: int,
-    end: int,
-    chunk_file: str,
-    download_id: int,
-) -> int:
-    """Download a single byte range chunk. Returns bytes downloaded."""
-    headers = {"Range": f"bytes={start}-{end}"}
-    downloaded = 0
-
-    # Resume: check existing partial chunk
-    existing_size = 0
-    if os.path.exists(chunk_file):
-        existing_size = os.path.getsize(chunk_file)
-        if existing_size >= (end - start + 1):
-            return existing_size  # chunk complete
-        start += existing_size
-
-    mode = "ab" if existing_size > 0 else "wb"
-    async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=None, connect=30)) as resp:
-        resp.raise_for_status()
-        with open(chunk_file, mode) as f:
-            async for chunk in resp.content.iter_chunked(65536):
-                if _cancel_flags.get(download_id):
-                    return downloaded
-                while _pause_flags.get(download_id):
-                    await asyncio.sleep(0.5)
-                f.write(chunk)
-                downloaded += len(chunk)
-
-    return existing_size + downloaded
-
-
-async def _merge_chunks(chunk_files: list[str], output_path: str):
-    """Merge chunk files into final output."""
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "wb") as out:
-        for chunk_file in chunk_files:
-            with open(chunk_file, "rb") as cf:
-                while True:
-                    data = cf.read(1024 * 1024)
-                    if not data:
-                        break
-                    out.write(data)
-            os.remove(chunk_file)
+        logger.warning(f"[Download #{download_id}] Progress not saved ({e}); continuing")
 
 
 async def download_file(
     download_id: int,
     url: str,
     output_path: str,
-    num_chunks: int | None = None,
     db_updater=None,
 ) -> bool:
-    """Main download function. Returns True on success."""
+    """Download url to output_path, resuming from the .parts file when the server allows. Returns True on success."""
     global _download_semaphore
     if _download_semaphore is None:
         logger.warning(
@@ -163,8 +197,6 @@ async def download_file(
             "This means init_downloader() was not called before the first download."
         )
         _download_semaphore = asyncio.Semaphore(_runtime["max_concurrent_downloads"])
-
-    num_chunks = 1
 
     logger.info(
         f"[Download #{download_id}] download_file called — "
@@ -177,13 +209,7 @@ async def download_file(
     _pause_flags[download_id] = False
 
     tmp_dir = f"{output_path}.parts"
-    logger.info(f"[Download #{download_id}] Creating tmp dir: {tmp_dir}")
-    try:
-        await asyncio.to_thread(os.makedirs, tmp_dir, exist_ok=True)
-    except Exception as e:
-        logger.error(f"[Download #{download_id}] Failed to create tmp dir '{tmp_dir}': {e}")
-        raise
-    logger.info(f"[Download #{download_id}] Tmp dir ready")
+    await asyncio.to_thread(os.makedirs, tmp_dir, exist_ok=True)
 
     # Capture the semaphore reference NOW (before any await).  apply_settings()
     # may replace _download_semaphore later; this task must release the same
@@ -191,22 +217,15 @@ async def download_file(
     sem = _download_semaphore
     slot_wait_start = time.time()
     if sem._value == 0:
-        logger.warning(
-            f"[Download #{download_id}] Semaphore is fully occupied "
-            f"(active_slots={len(_slot_active)}/{_runtime['max_concurrent_downloads']}) — "
-            "download will wait for a free slot"
-        )
-    else:
         logger.info(
-            f"[Download #{download_id}] Waiting for semaphore slot "
-            f"(free={sem._value}/{_runtime['max_concurrent_downloads']})..."
+            f"[Download #{download_id}] Waiting for a free slot "
+            f"(active_slots={len(_slot_active)}/{_runtime['max_concurrent_downloads']})"
         )
     await sem.acquire()
-    slot_wait_elapsed = time.time() - slot_wait_start
     _slot_active.add(download_id)
     _slot_semaphore[download_id] = sem
     logger.info(
-        f"[Download #{download_id}] Slot acquired after {slot_wait_elapsed:.1f}s wait "
+        f"[Download #{download_id}] Slot acquired after {time.time() - slot_wait_start:.1f}s wait "
         f"(active_slots={len(_slot_active)}/{_runtime['max_concurrent_downloads']})"
     )
 
@@ -216,33 +235,20 @@ async def download_file(
         async with aiohttp.ClientSession(
             connector=connector, headers={"User-Agent": xtream.USER_AGENT}
         ) as session:
-            logger.info(f"[Download #{download_id}] Checking range support for: {url[:80]}...")
-            supports_range, total_bytes = await _check_range_support(session, url, download_id)
-            logger.info(
-                f"[Download #{download_id}] Range support: {supports_range}, "
-                f"size: {total_bytes} bytes ({total_bytes / 1024 / 1024:.1f} MB)"
-            )
-            max_retries = max(0, int(_runtime.get("max_retries", 0)))
-            attempts = max_retries + 1
+            attempts = max(0, int(_runtime.get("max_retries", 0))) + 1
             for attempt in range(1, attempts + 1):
                 try:
-                    return await _single_stream_download(
-                        session,
-                        download_id,
-                        url,
-                        output_path,
-                        total_bytes,
-                        tmp_dir,
-                        db_updater,
-                        supports_range,
+                    return await _stream_download(
+                        session, download_id, url, output_path, tmp_dir, db_updater
                     )
-                except IncompleteDownloadError as e:
-                    if attempt >= attempts:
+                except Exception as e:
+                    if attempt >= attempts or not _is_retryable(e):
                         raise
-                    backoff = min(2 * attempt, 6)
+                    backoff = min(RETRY_BACKOFF_STEP_S * attempt, 10.0)
                     logger.warning(
-                        f"[Download #{download_id}] Incomplete download ({e}); "
-                        f"retrying in {backoff}s ({attempt}/{attempts - 1})"
+                        f"[Download #{download_id}] Attempt {attempt} failed "
+                        f"({type(e).__name__}: {e}); retrying in {backoff}s "
+                        f"({attempt}/{attempts - 1})"
                     )
                     await asyncio.sleep(backoff)
             raise IncompleteDownloadError("Download failed after retries")
@@ -256,106 +262,121 @@ async def download_file(
             held.release()
 
 
-async def _single_stream_download(
+async def _stream_download(
     session: aiohttp.ClientSession,
     download_id: int,
     url: str,
     output_path: str,
-    total_bytes: int,
     tmp_dir: str,
     db_updater,
-    supports_range: bool,
 ) -> bool:
-    """Fallback single-stream download."""
-    logger.info(f"[Download #{download_id}] Single-stream download starting")
-    await asyncio.to_thread(Path(output_path).parent.mkdir, parents=True, exist_ok=True)
+    """One attempt: stream into tmp_dir/stream, resuming from its size via Range when possible.
 
-    # Transition status to "downloading" immediately — same as the parallel chunk path.
-    # Without this the status stays "queued" in both the DB and WebSocket until completion.
-    if db_updater:
-        await db_updater(download_id, status="downloading", total_bytes=total_bytes)
-    await _broadcast(download_id, {"status": "downloading", "total_bytes": total_bytes})
-
+    The size and resumability come from the GET itself: this provider answers HEAD
+    with 463 and allows one connection, so a separate probe tells us nothing.
+    """
     tmp_file = os.path.join(tmp_dir, "stream")
-    downloaded = 0
-    start_time = time.time()
+    offset = await asyncio.to_thread(_file_size, tmp_file)
+    headers = {"Range": f"bytes={offset}-"} if offset else {}
 
-    if os.path.exists(tmp_file):
-        downloaded = os.path.getsize(tmp_file)
-
-    headers = {}
-    if downloaded > 0 and not supports_range:
-        await asyncio.to_thread(os.remove, tmp_file)
-        downloaded = 0
-
-    if downloaded > 0 and supports_range:
-        headers["Range"] = f"bytes={downloaded}-"
-
-    mode = "ab" if downloaded > 0 else "wb"
-    try:
-        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=None, connect=30)) as resp:
-            resp.raise_for_status()
-            if total_bytes == 0:
-                total_bytes = int(resp.headers.get("Content-Length", 0))
-
-            with open(tmp_file, mode) as f:
-                try:
-                    async for chunk in resp.content.iter_chunked(65536):
-                        if _cancel_flags.get(download_id):
-                            return False
-                        while _pause_flags.get(download_id):
-                            await asyncio.sleep(0.5)
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        elapsed = time.time() - start_time
-                        speed = int(downloaded / elapsed) if elapsed > 0 else 0
-                        pct = (downloaded / total_bytes * 100) if total_bytes > 0 else 0
-                        if db_updater:
-                            await db_updater(
-                                download_id,
-                                downloaded_bytes=downloaded,
-                                progress_pct=round(pct, 2),
-                                speed_bps=speed,
-                                total_bytes=total_bytes,
-                            )
-                        await _broadcast(download_id, {
-                            "progress": round(pct, 2),
-                            "speed_bps": speed,
-                            "downloaded_bytes": downloaded,
-                            "total_bytes": total_bytes,
-                        })
-
-                        limit = _runtime["speed_limit_bps"]
-                        if limit > 0:
-                            expected = downloaded / limit
-                            if elapsed < expected:
-                                await asyncio.sleep(expected - elapsed)
-                except aiohttp.ClientPayloadError as e:
-                    if total_bytes > 0 and downloaded < total_bytes:
-                        raise IncompleteDownloadError(
-                            f"server closed early: expected {total_bytes} bytes, got {downloaded}"
-                        ) from e
-                    if downloaded == 0:
-                        raise
-
-        if total_bytes > 0 and downloaded < total_bytes:
+    async with session.get(url, headers=headers, timeout=_STREAM_TIMEOUT) as resp:
+        if resp.status == 416:
+            await asyncio.to_thread(_remove, tmp_file)
             raise IncompleteDownloadError(
-                f"incomplete download: expected {total_bytes} bytes, got {downloaded}"
+                f"server rejected resume at byte {offset}; starting over"
             )
-
-        await asyncio.to_thread(os.rename, tmp_file, output_path)
-        try:
-            await asyncio.to_thread(os.rmdir, tmp_dir)
-        except OSError:
-            pass
+        resp.raise_for_status()
+        if offset and resp.status != 206:
+            # Appending a full body to the partial file would corrupt it.
+            logger.info(f"[Download #{download_id}] Server ignored Range; restarting from zero")
+            offset = 0
+        if offset and _range_start(resp) != offset:
+            await asyncio.to_thread(_remove, tmp_file)
+            raise IncompleteDownloadError(
+                f"server answered with a range not starting at byte {offset}; starting over"
+            )
+        total = _expected_total(resp)
+        logger.info(
+            f"[Download #{download_id}] Streaming from byte {offset} "
+            f"(HTTP {resp.status}, total {total / 1024 / 1024:.1f} MB)"
+        )
 
         if db_updater:
-            await db_updater(download_id, status="completed", progress_pct=100.0)
-        await _broadcast(download_id, {"status": "completed", "progress": 100.0})
-        return True
-    except Exception as e:
-        logger.error(f"[Download #{download_id}] Single stream download failed: {e}", exc_info=True)
-        raise
+            await db_updater(download_id, status="downloading", total_bytes=total, downloaded_bytes=offset)
+        await _broadcast(download_id, {"status": "downloading", "total_bytes": total, "downloaded_bytes": offset})
+
+        downloaded = offset
+        meter = _Meter(offset)
+        last_broadcast = last_persist = time.monotonic()
+        with open(tmp_file, "ab" if offset else "wb") as f:
+            try:
+                async for chunk in resp.content.iter_chunked(READ_CHUNK):
+                    if _cancel_flags.get(download_id):
+                        return False
+                    if _pause_flags.get(download_id):
+                        while _pause_flags.get(download_id):
+                            await asyncio.sleep(0.5)
+                        meter.restart(downloaded)
+                    await asyncio.to_thread(f.write, chunk)
+                    downloaded += len(chunk)
+
+                    now = time.monotonic()
+                    if now - last_broadcast >= BROADCAST_INTERVAL_S:
+                        last_broadcast = now
+                        progress = {
+                            "progress_pct": round(downloaded / total * 100, 2) if total else 0,
+                            "speed_bps": meter.speed(downloaded),
+                            "downloaded_bytes": downloaded,
+                            "total_bytes": total,
+                        }
+                        await _broadcast(download_id, {
+                            "progress": progress["progress_pct"],
+                            "speed_bps": progress["speed_bps"],
+                            "downloaded_bytes": downloaded,
+                            "total_bytes": total,
+                        })
+                        if now - last_persist >= PERSIST_INTERVAL_S:
+                            last_persist = now
+                            await _save_progress(db_updater, download_id, **progress)
+
+                    delay = meter.throttle_delay(downloaded, _runtime["speed_limit_bps"])
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+            except aiohttp.ClientPayloadError as e:
+                raise IncompleteDownloadError(
+                    f"server closed the stream at {downloaded} of {total or 'unknown'} bytes"
+                ) from e
+
+    await _save_progress(db_updater, download_id, downloaded_bytes=downloaded, speed_bps=0)
+    if total and downloaded != total:
+        if downloaded > total:
+            await asyncio.to_thread(_remove, tmp_file)
+        raise IncompleteDownloadError(f"expected {total} bytes, got {downloaded}")
+
+    await asyncio.to_thread(os.replace, tmp_file, output_path)
+    try:
+        await asyncio.to_thread(os.rmdir, tmp_dir)
+    except OSError:
+        pass
+
+    if db_updater:
+        try:
+            await db_updater(
+                download_id,
+                status="completed",
+                progress_pct=100.0,
+                total_bytes=downloaded,
+                downloaded_bytes=downloaded,
+                speed_bps=0,
+                completed_at=datetime.now(timezone.utc),
+            )
+        except Exception as e:
+            # The file is complete; failing the download now would be a lie.
+            # The orphan reaper marks it completed once the database is back.
+            logger.error(f"[Download #{download_id}] File done but status not saved ({e})")
+    await _broadcast(download_id, {"status": "completed", "progress": 100.0, "speed_bps": 0})
+    logger.info(f"[Download #{download_id}] Completed: {downloaded} bytes")
+    return True
 
 
 def pause_download(download_id: int):
@@ -410,3 +431,7 @@ def unregister_task(download_id: int):
     _pause_flags.pop(download_id, None)
     _slot_active.discard(download_id)
     _slot_semaphore.pop(download_id, None)
+
+
+def active_download_ids() -> set[int]:
+    return set(_active_downloads)
