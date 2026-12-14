@@ -89,6 +89,7 @@ async def _broadcast(download_id: int, data: dict):
 BROADCAST_INTERVAL_S = 1.0
 PERSIST_INTERVAL_S = 5.0
 SPEED_WINDOW_S = 5.0
+MIN_SPEED_WINDOW_S = 0.5
 READ_CHUNK = 65536
 RETRY_BACKOFF_STEP_S = 2.0
 # 463 is what this provider answers when the account's single connection is still
@@ -119,6 +120,12 @@ def _remove(path: str) -> None:
         pass
 
 
+def _range_start(resp: aiohttp.ClientResponse) -> int | None:
+    """First byte of a 206 body, from `Content-Range: bytes <start>-<end>/<total>`."""
+    start = resp.headers.get("Content-Range", "").partition(" ")[2].partition("-")[0]
+    return int(start) if start.isdigit() else None
+
+
 def _expected_total(resp: aiohttp.ClientResponse) -> int:
     """Full file size from the response, or 0 when the server doesn't say."""
     if resp.status == 206:
@@ -143,6 +150,7 @@ class _Meter:
         self._window: deque[tuple[float, int]] = deque([(now, current_bytes)])
         self._pace_start = now
         self._pace_bytes = current_bytes
+        self._last_speed = 0
 
     def speed(self, current_bytes: int) -> int:
         now = time.monotonic()
@@ -151,7 +159,11 @@ class _Meter:
             self._window.popleft()
         start_t, start_bytes = self._window[0]
         elapsed = now - start_t
-        return int((current_bytes - start_bytes) / elapsed) if elapsed > 0 else 0
+        # Right after a restart (resume from pause) the window is milliseconds
+        # wide and one chunk would read as a huge speed.
+        if elapsed >= MIN_SPEED_WINDOW_S:
+            self._last_speed = int((current_bytes - start_bytes) / elapsed)
+        return self._last_speed
 
     def throttle_delay(self, current_bytes: int, limit_bps: int) -> float:
         if limit_bps <= 0:
@@ -278,6 +290,11 @@ async def _stream_download(
             # Appending a full body to the partial file would corrupt it.
             logger.info(f"[Download #{download_id}] Server ignored Range; restarting from zero")
             offset = 0
+        if offset and _range_start(resp) != offset:
+            await asyncio.to_thread(_remove, tmp_file)
+            raise IncompleteDownloadError(
+                f"server answered with a range not starting at byte {offset}; starting over"
+            )
         total = _expected_total(resp)
         logger.info(
             f"[Download #{download_id}] Streaming from byte {offset} "
@@ -343,15 +360,20 @@ async def _stream_download(
         pass
 
     if db_updater:
-        await db_updater(
-            download_id,
-            status="completed",
-            progress_pct=100.0,
-            total_bytes=downloaded,
-            downloaded_bytes=downloaded,
-            speed_bps=0,
-            completed_at=datetime.now(timezone.utc),
-        )
+        try:
+            await db_updater(
+                download_id,
+                status="completed",
+                progress_pct=100.0,
+                total_bytes=downloaded,
+                downloaded_bytes=downloaded,
+                speed_bps=0,
+                completed_at=datetime.now(timezone.utc),
+            )
+        except Exception as e:
+            # The file is complete; failing the download now would be a lie.
+            # The orphan reaper marks it completed once the database is back.
+            logger.error(f"[Download #{download_id}] File done but status not saved ({e})")
     await _broadcast(download_id, {"status": "completed", "progress": 100.0, "speed_bps": 0})
     logger.info(f"[Download #{download_id}] Completed: {downloaded} bytes")
     return True

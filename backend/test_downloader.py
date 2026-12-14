@@ -34,6 +34,18 @@ class FakeProvider:
         if self.mode == "ignore_range":
             start = 0
         honored = rng is not None and self.mode != "ignore_range"
+        if honored and start >= len(BODY):
+            return web.Response(status=416)
+        if self.mode == "wrong_range" and first:
+            # Right length, wrong bytes: appending it gives a file of the expected
+            # size with the wrong content, so only the range-start check catches it.
+            resp = web.StreamResponse(status=206)
+            resp.content_length = len(BODY) - start
+            resp.headers["Content-Range"] = f"bytes 0-{len(BODY) - start - 1}/{len(BODY)}"
+            await resp.prepare(request)
+            await resp.write(BODY[:len(BODY) - start])
+            await resp.write_eof()
+            return resp
 
         if self.mode == "chunked":
             resp = web.StreamResponse()
@@ -57,7 +69,7 @@ class FakeProvider:
         return resp
 
 
-async def _run(mode: str, partial: bytes = b"") -> tuple[bool, bytes, list, FakeProvider]:
+async def _run(mode: str, partial: bytes, fail_writes: set[str]) -> tuple[bool, bytes, list, FakeProvider]:
     provider = FakeProvider(mode)
     app = web.Application()
     app.router.add_get("/movie.mkv", provider.handle)
@@ -70,11 +82,17 @@ async def _run(mode: str, partial: bytes = b"") -> tuple[bool, bytes, list, Fake
     writes: list[dict] = []
 
     async def updater(_id, **fields):
+        kind = fields.get("status", "progress")
+        if kind in fail_writes:
+            raise ConnectionError(f"database down ({kind} write)")
         writes.append(fields)
 
+    saved = dict(dl._runtime), dl.RETRY_BACKOFF_STEP_S, dl.BROADCAST_INTERVAL_S, dl.PERSIST_INTERVAL_S
     dl.init_downloader(1)
     dl._runtime["max_retries"] = 3
     dl.RETRY_BACKOFF_STEP_S = 0.01
+    if "progress" in fail_writes:  # make progress writes actually happen in a fast local run
+        dl.BROADCAST_INTERVAL_S = dl.PERSIST_INTERVAL_S = 0
     try:
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "movie.mkv")
@@ -87,14 +105,18 @@ async def _run(mode: str, partial: bytes = b"") -> tuple[bool, bytes, list, Fake
             assert not os.path.exists(f"{out}.parts"), "parts dir left behind"
     finally:
         await runner.cleanup()
+        dl._runtime.clear()
+        dl._runtime.update(saved[0])
+        dl.RETRY_BACKOFF_STEP_S, dl.BROADCAST_INTERVAL_S, dl.PERSIST_INTERVAL_S = saved[1:]
     return ok, data, writes, provider
 
 
-def check(mode: str, partial: bytes = b""):
-    ok, data, writes, provider = asyncio.run(_run(mode, partial))
+def check(mode: str, partial: bytes = b"", fail_writes: set[str] = frozenset()):
+    ok, data, writes, provider = asyncio.run(_run(mode, partial, fail_writes))
     assert ok, mode
     assert data == BODY, f"{mode}: file differs ({len(data)} vs {len(BODY)} bytes)"
-    assert writes[-1]["status"] == "completed", writes[-1]
+    if "completed" not in fail_writes:
+        assert writes[-1]["status"] == "completed", writes[-1]
     return writes, provider
 
 
@@ -130,12 +152,38 @@ def test_unknown_length_completes():
     check("chunked")
 
 
+def test_failing_progress_writes_do_not_fail_the_download():
+    writes, _ = check("ranges", fail_writes={"progress"})
+    assert all("status" in w for w in writes), writes
+
+
+def test_unsaved_completion_still_reports_success():
+    # The file is in place; the orphan reaper records it once the DB is back.
+    check("ranges", fail_writes={"completed"})
+
+
+def test_rejected_resume_restarts_from_zero():
+    _, provider = check("ranges", partial=BODY + b"extra")
+    assert provider.requests == [f"bytes={len(BODY) + 5}-", None], provider.requests
+
+
+def test_206_at_the_wrong_offset_is_not_appended():
+    _, provider = check("wrong_range", partial=BODY[:500_000])
+    assert provider.requests == ["bytes=500000-", None], provider.requests
+
+
 def test_speed_ignores_bytes_already_on_disk():
     # Resuming at 900 MB used to report 900 MB / elapsed as the speed.
     import time
     meter = dl._Meter(current_bytes=900_000_000)
     time.sleep(0.05)
     assert meter.speed(900_065_536) < 10_000_000
+
+
+def test_speed_right_after_resume_is_not_a_spike():
+    meter = dl._Meter(current_bytes=0)
+    meter.restart(1_000_000)
+    assert meter.speed(1_065_536) == 0
 
 
 if __name__ == "__main__":

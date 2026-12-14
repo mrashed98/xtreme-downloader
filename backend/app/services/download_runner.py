@@ -1,8 +1,9 @@
 import asyncio
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from app.database import AsyncSessionLocal
 from app.models.download import Download, DownloadStatus
@@ -75,30 +76,54 @@ def schedule_download(download_id: int, url: str, file_path: str, label: str = "
     return task
 
 
+def _finished_on_disk(file_path: str | None) -> bool:
+    # The .parts dir is removed only after the file is moved into place.
+    return bool(file_path) and os.path.exists(file_path) and not os.path.exists(f"{file_path}.parts")
+
+
 async def reap_orphaned_downloads() -> list[int]:
-    """Fail rows that say queued/downloading but have no task behind them.
+    """Settle rows that say queued/downloading but have no task behind them.
 
     That happens when a task dies without managing to record it (e.g. the
-    database was down when it tried). Failed rows can be retried from the UI.
+    database was down when it tried). A row whose file is already complete on
+    disk becomes completed; the rest become failed, which the UI can retry.
+    Assumes a single backend process, like the startup reset in main.py.
     """
     cutoff = datetime.now(timezone.utc) - ORPHAN_GRACE
-    stmt = update(Download).where(
+    query = select(Download.id, Download.file_path).where(
         Download.status.in_([DownloadStatus.queued, DownloadStatus.downloading]),
         Download.updated_at < cutoff,
     )
     live = dl_service.active_download_ids()
     if live:
-        stmt = stmt.where(Download.id.not_in(live))
+        query = query.where(Download.id.not_in(live))
     async with AsyncSessionLocal() as session:
-        result = await session.execute(
-            stmt.values(
-                status=DownloadStatus.failed,
-                speed_bps=0,
-                error_message="Download stopped unexpectedly (no running task) — retry it",
-            ).returning(Download.id)
+        orphans = (await session.execute(query)).all()
+        if not orphans:
+            return []
+        finished = await asyncio.to_thread(
+            lambda: {row.id for row in orphans if _finished_on_disk(row.file_path)}
         )
-        ids = [row[0] for row in result.fetchall()]
+        failed = [row.id for row in orphans if row.id not in finished]
+        if finished:
+            await session.execute(
+                update(Download).where(Download.id.in_(finished)).values(
+                    status=DownloadStatus.completed,
+                    progress_pct=100.0,
+                    speed_bps=0,
+                    completed_at=datetime.now(timezone.utc),
+                )
+            )
+        if failed:
+            await session.execute(
+                update(Download).where(Download.id.in_(failed)).values(
+                    status=DownloadStatus.failed,
+                    speed_bps=0,
+                    error_message="Download stopped unexpectedly (no running task) — retry it",
+                )
+            )
         await session.commit()
-    if ids:
-        logger.warning(f"Marked {len(ids)} orphaned download(s) as failed: {ids}")
-    return ids
+    logger.warning(
+        f"Settled orphaned downloads: completed={sorted(finished)} failed={sorted(failed)}"
+    )
+    return sorted(finished) + sorted(failed)
